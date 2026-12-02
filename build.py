@@ -269,9 +269,9 @@ def index():
       </div>
     </div>
     <div class="hero-art">
-      <canvas data-hero role="img" aria-label="A large flower drawn from thousands of dots on a grid; the dots scatter away from the cursor and settle back."></canvas>
+      <canvas data-hero role="img" aria-label="A slowly turning 3D flower with rounded petals, drawn in dithered pixels; it tilts toward the cursor and the pixels stir where you point."></canvas>
       <button class="play-btn" type="button" data-breakout aria-pressed="false">Play Breakout</button>
-      <div class="fig">Fig. 1, halftone bloom</div>
+      <div class="fig">Fig. 1, dithered bloom</div>
     </div>
   </section>
 

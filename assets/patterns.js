@@ -603,6 +603,104 @@
     return Math.max(0, Math.min(1, tone));
   }
 
+  /* ---------- hero art: a 3D bloom built from spheres, shaded, then ordered-dithered into a few theme tones ---------- */
+  var BAYER = (function () { var m = [[0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26], [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25], [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]];
+    var f = new Float32Array(64); for (var j = 0; j < 8; j++) for (var i = 0; i < 8; i++) f[j * 8 + i] = (m[j][i] + 0.5) / 64; return f; })();
+  function rgb(hex) { hex = (hex || '#000').replace('#', ''); if (hex.length === 3) hex = hex.replace(/./g, '$&$&'); var n = parseInt(hex, 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+  function mixc(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+  // the bloom in its own space: z is the flower's axis. Each petal is a chain of spheres, swelling to a round tip.
+  function bloomSpheres() {
+    var out = [], P = 9;
+    for (var k = 0; k < P; k++) {
+      var a = k / P * Math.PI * 2, ca = Math.cos(a), sa = Math.sin(a), n = 26;
+      for (var s = 0; s < n; s++) {               // densely packed spheres read as one smooth, swelling petal
+        var t = s / (n - 1), r = 0.075 + 0.115 * Math.sin(Math.min(1, t * 1.15) * Math.PI * 0.62);
+        var d = 0.18 + t * 0.72, lift = 0.14 * Math.sin(t * Math.PI) - 0.04 * t;
+        out.push({ x: ca * d, y: sa * d, z: lift, r: r, ao: 0.45 + 0.55 * t, glow: 0 });
+      }
+      out.push({ x: ca * 0.92, y: sa * 0.92, z: 0.04, r: 0.14, ao: 1, glow: 0.35 });   // the round, bright tip
+    }
+    for (var m = 0; m < 8; m++) { var b = (m + 0.5) / 8 * Math.PI * 2; out.push({ x: Math.cos(b) * 0.2, y: Math.sin(b) * 0.2, z: 0.14, r: 0.085, ao: 0.8, glow: 0.35 }); }
+    out.push({ x: 0, y: 0, z: 0.1, r: 0.17, ao: 0.9, glow: 0.1 });
+    return out;
+  }
+  var BLOOM = bloomSpheres();
+  Hero.prototype.artSetup = function () {
+    var px = this.W < 600 ? 3 : 4;
+    this.px = px; this.gw = Math.ceil(this.W / px); this.gh = Math.ceil(this.H / px);
+    this.lo = document.createElement('canvas'); this.lo.width = this.gw; this.lo.height = this.gh;
+    this.lctx = this.lo.getContext('2d'); this.img = this.lctx.createImageData(this.gw, this.gh);
+    this.zb = new Float32Array(this.gw * this.gh); this.sh = new Float32Array(this.gw * this.gh);
+    this.tilt = { x: 0, y: 0 }; this.stir = 0; this.form = reduced ? 1 : 0; this.t0 = performance.now();
+  };
+  // shade the bloom into this.sh (0 = background, 0.02..1 = lit surface) for time t (seconds)
+  Hero.prototype.artShade = function (t) {
+    var gw = this.gw, gh = this.gh, px = this.px, zb = this.zb, sh = this.sh, wide = this.W >= 700;
+    zb.fill(-1e9); sh.fill(0);
+    var cx = (wide ? this.W * 0.57 : this.W * 0.55) / px, cy = (wide ? this.H * 0.44 : this.H * 0.42) / px;
+    var S = (wide ? Math.min(this.W, this.H) * 0.39 : Math.min(this.W, this.H) * 0.4) / px;
+    var spin = t * 0.16, tx = 0.55 + 0.08 * Math.sin(t * 0.5) + this.tilt.y, ty = -0.32 + 0.05 * Math.cos(t * 0.4) + this.tilt.x;
+    var cs = Math.cos(spin), ss = Math.sin(spin), cxx = Math.cos(tx), sxx = Math.sin(tx), cy_ = Math.cos(ty), sy_ = Math.sin(ty);
+    var L = [-0.48, -0.62, 0.62], ll = Math.sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]); L = [L[0] / ll, L[1] / ll, L[2] / ll];
+    var H = [L[0], L[1], L[2] + 1], hl = Math.sqrt(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]); H = [H[0] / hl, H[1] / hl, H[2] / hl];
+    function view(x, y, z) {                 // spin about the flower axis, tilt toward the viewer, then a little yaw
+      var x1 = x * cs - y * ss, y1 = x * ss + y * cs;
+      var y2 = y1 * cxx - z * sxx, z2 = y1 * sxx + z * cxx;
+      return [x1 * cy_ + z2 * sy_, y2, -x1 * sy_ + z2 * cy_];
+    }
+    function splat(vx, vy, vz, r, ao, glow) {
+      var X = cx + vx * S, Y = cy + vy * S, Rr = r * S, R2 = Rr * Rr;
+      var i0 = Math.max(0, Math.floor(X - Rr)), i1 = Math.min(gw - 1, Math.ceil(X + Rr)), j0 = Math.max(0, Math.floor(Y - Rr)), j1 = Math.min(gh - 1, Math.ceil(Y + Rr));
+      for (var j = j0; j <= j1; j++) { var dy = j + 0.5 - Y, dy2 = dy * dy; if (dy2 > R2) continue;
+        for (var i = i0; i <= i1; i++) {
+          var dx = i + 0.5 - X, d2 = dx * dx + dy2; if (d2 >= R2) continue;
+          var dz = Math.sqrt(R2 - d2), z = vz * S + dz, k = j * gw + i; if (z <= zb[k]) continue;
+          zb[k] = z; var nx = dx / Rr, ny = dy / Rr, nz = dz / Rr;
+          var diff = Math.max(0, nx * L[0] + ny * L[1] + nz * L[2]), spec = Math.pow(Math.max(0, nx * H[0] + ny * H[1] + nz * H[2]), 24);
+          var rim = Math.pow(1 - nz, 3) * 0.18;
+          sh[k] = Math.max(0.03, Math.min(1, (0.08 + 0.6 * diff) * ao + 0.5 * spec + glow * diff - rim));
+        }
+      }
+    }
+    // stem: a soft column of spheres falling out of the bottom of the frame
+    var base = view(0, 0, -0.08);
+    for (var q = 0; q < 90; q++) { var f = q / 89; splat(base[0] - 0.14 * f * f - 0.02, base[1] + 0.1 + f * 1.6, base[2] - 0.4 - f * 0.1, 0.1, 0.5, 0); }
+    for (var b = 0; b < BLOOM.length; b++) { var o = BLOOM[b], v = view(o.x, o.y, o.z); splat(v[0], v[1], v[2], o.r, o.ao, o.glow); }
+    if (wide) for (var j2 = 0; j2 < gh; j2++) for (var i2 = 0; i2 < gw; i2++) {   // density fade toward the headline
+      var fx = Math.min(1, Math.max(0, (i2 * px) / (this.W * 0.3))), fk = j2 * gw + i2; if (sh[fk]) sh[fk] *= fx * fx * (3 - 2 * fx);
+    }
+  };
+  // dither the shade into the theme's tones and draw it, pixel-perfect
+  Hero.prototype.artDraw = function (now) {
+    var gw = this.gw, gh = this.gh, sh = this.sh, d = this.img.data, p = PAL;
+    var bg = rgb(p.field), lv = [bg, rgb(p.soft), rgb(p.mark), rgb(p.dark ? p.ink : p.page)], dotc = mixc(bg, rgb(p.soft), 0.35);
+    var form = this.form, mx = this.mx / this.px, my = this.my / this.px, R = 26, stir = this.stir, seed = (now / 90) | 0;
+    for (var j = 0; j < gh; j++) for (var i = 0; i < gw; i++) {
+      var si = i, sj = j;
+      if (stir > 0.01) {                       // near the cursor, pixels get stirred up, then settle back
+        var dx = i - mx, dy = j - my, dd = dx * dx + dy * dy;
+        if (dd < R * R) { var f = (1 - Math.sqrt(dd) / R) * stir * 5; si = Math.round(i + (hash(i, j, seed) - 0.5) * f * 2 + dx / (Math.sqrt(dd) + 1) * f); sj = Math.round(j + (hash(j, i, seed + 3) - 0.5) * f * 2 + dy / (Math.sqrt(dd) + 1) * f); if (si < 0 || sj < 0 || si >= gw || sj >= gh) { si = i; sj = j; } }
+      }
+      var v = sh[sj * gw + si], th = BAYER[(j & 7) * 8 + (i & 7)], c;
+      if (v > 0 && th <= form) { var x = v * 3, lo = x | 0, fr = x - lo; if (lo >= 3) { lo = 2; fr = 1; } c = lv[fr > th ? lo + 1 : lo]; }
+      else c = (i % 6 === 0 && j % 6 === 0) ? dotc : bg;
+      var k = (j * gw + i) * 4; d[k] = c[0]; d[k + 1] = c[1]; d[k + 2] = c[2]; d[k + 3] = 255;
+    }
+    this.lctx.putImageData(this.img, 0, 0);
+    var ctx = this.ctx; ctx.imageSmoothingEnabled = false; ctx.drawImage(this.lo, 0, 0, gw * this.px, gh * this.px);
+  };
+  Hero.prototype.artStep = function (now) {
+    if (!this.lo) return;
+    var t = reduced ? 2 : (now - this.t0) / 1000;
+    var tx = 0, ty = 0;
+    if (this.inside && !reduced) { tx = (this.mx / this.W - 0.6) * 0.5; ty = (this.my / this.H - 0.5) * 0.4; }
+    this.tilt.x += (tx - this.tilt.x) * 0.06; this.tilt.y += (ty - this.tilt.y) * 0.06;
+    this.stir += ((this.inside && !reduced ? 1 : 0) - this.stir) * 0.12;
+    if (this.form < 1) this.form = Math.min(1, this.form + 0.025);
+    this.artShade(t); this.artDraw(now);
+  };
+
   function Hero(el) {
     var self = this;
     this.el = el; this.cells = []; this.mx = -1e4; this.my = -1e4; this.inside = false; this.raf = 0; this.mode = 'art';
@@ -637,18 +735,30 @@
     if (!this.el.clientWidth) return;
     var c = setup(this.el); this.ctx = c.ctx; this.W = c.W; this.H = c.H;
     var wide = c.W >= 700, cell = c.W < 600 ? 9 : 12;
+    this.artSetup(); if (!intro) this.form = 1; this.artShade(2);
     var cols = Math.ceil(c.W / cell), rows = Math.ceil(c.H / cell);
     this.cell = cell; this.cols = cols; this.rows = rows; this.cells = [];
     for (var j = 0; j < rows; j++) for (var i = 0; i < cols; i++) {
       var x = i * cell + cell / 2, y = j * cell + cell / 2;
-      var o = { x: x, y: y, t: flowerTone(x, y, c.W, c.H, wide), micro: (i + j) % 3 === 0 && i % 2 === 0, ox: 0, oy: 0, alive: true };
+      var o = { x: x, y: y, t: this.toneAt(x, y), micro: (i + j) % 3 === 0 && i % 2 === 0, ox: 0, oy: 0, alive: true };
       if (intro && !reduced) { o.ox = (hash(i, j, 7) - 0.5) * 320; o.oy = (hash(i, j, 8) - 0.5) * 320; }
       this.cells.push(o);
     }
     if (this.mode === 'game') this.resetBoard();
     this.kick();
   };
-  Hero.prototype.kick = function () { var self = this; if (this.raf) return; this.raf = requestAnimationFrame(function (t) { self.raf = 0; if (self.mode === 'game') self.gameStep(t); else self.step(); }); };
+  Hero.prototype.toneAt = function (x, y) {      // the brick grid for Breakout reads its tones from the rendered bloom
+    var i = Math.min(this.gw - 1, (x / this.px) | 0), j = Math.min(this.gh - 1, (y / this.px) | 0), v = this.sh[j * this.gw + i];
+    return v ? Math.max(0.06, v) : 0;
+  };
+  Hero.prototype.kick = function () { var self = this; if (this.raf) return; this.raf = requestAnimationFrame(function (t) { self.raf = 0; if (self.mode === 'game') self.gameStep(t); else if (window.__stitch) self.step(); else self.loop(t); }); };
+  Hero.prototype.loop = function (now) {
+    if (!this.visible) return;
+    if (!this.lastArt || now - this.lastArt > 32) {                 // about 30 frames a second is plenty for this
+      if (!document.documentElement.classList.contains('in-call')) { this.lastArt = now; this.artStep(now); }
+    }
+    if (!reduced || this.form < 1 || this.inside || this.stir > 0.01) this.kick();
+  };
   Hero.prototype.dot = function (ctx, o, X, Y, hollow) {
     var rad = (0.16 + 0.84 * o.t) * this.cell * 0.48;
     if (window.__stitch) { ctx.strokeStyle = o.t > 0.45 ? PAL.mark : PAL.soft; ctx.lineWidth = Math.max(1, rad * 0.45); ctx.lineCap = 'round'; cross(ctx, X, Y, rad * 0.8); return; }
